@@ -13,6 +13,15 @@ type CallbellSendResult = {
   messageStatusPayload?: unknown;
 };
 
+// The send API answers { message: { uuid, status } }; older code expected uuid at the top level.
+function readSendResult(body: unknown): CallbellSendResult {
+  const root = body && typeof body === "object" ? body as Record<string, unknown> : {};
+  const message = root.message && typeof root.message === "object" ? root.message as Record<string, unknown> : {};
+  const uuid = typeof message.uuid === "string" ? message.uuid : typeof root.uuid === "string" ? root.uuid : "";
+  const status = typeof message.status === "string" ? message.status : typeof root.status === "string" ? root.status : undefined;
+  return { uuid, status, messageStatusPayload: body };
+}
+
 export function isCallbellConfigured() {
   return Boolean(process.env.CALLBELL_API_KEY);
 }
@@ -58,7 +67,7 @@ export async function sendCallbellTemplate(input: CallbellTemplateRequest) {
     throw new Error(`callbell_send_failed:${response.status}:${providerBody.slice(0, 300)}`);
   }
 
-  return (await response.json()) as CallbellSendResult;
+  return readSendResult(await response.json().catch(() => ({})));
 }
 
 
@@ -73,7 +82,7 @@ export async function sendCallbellText(input: { to: string; text: string }) {
     signal: AbortSignal.timeout(12_000),
   });
   if (!response.ok) throw new Error(`callbell_send_failed:${response.status}`);
-  return (await response.json()) as CallbellSendResult;
+  return readSendResult(await response.json().catch(() => ({})));
 }
 
 export function mapCallbellStatus(status: string) {

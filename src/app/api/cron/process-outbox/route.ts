@@ -1,4 +1,5 @@
 import { createAdminClient } from "@/lib/supabase/admin";
+import { fetchAllRows } from "@/lib/supabase/fetch-all";
 import { isCallbellConfigured, sendCallbellTemplate } from "@/lib/integrations/callbell";
 import { buildCourseEmail, formatCourseSchedule, formatCourseTimezone, formatFiperEmailSender } from "@/lib/email/course-email";
 
@@ -85,14 +86,18 @@ async function sendWhatsApp(to: string, data: WhatsAppCourseTemplateData, templa
   }
   return sendTwilio(to, data.name, data.title, data.scheduleLabel, templateKey, data.attendanceDetails);
 }
+// Reminder deliveries must be unique per scheduled occurrence so a rescheduled course gets a new reminder.
+// Registration confirmations remain one-time per registration/channel.
+function deliveryKey(registrationId: string, templateKey: string, channel: string, scheduledFor: string) {
+  const occurrence = templateKey === "registration_confirmation" ? "" : `:${new Date(scheduledFor).toISOString()}`;
+  return `${registrationId}:${templateKey}:${channel}${occurrence}`;
+}
+
 async function ensureDelivery(supabase: ReturnType<typeof createAdminClient>, registration: JsonRecord, channel: "email" | "whatsapp", templateKey = "registration_confirmation", scheduledFor = new Date().toISOString()) {
   const registrationId = text(registration.id);
   const session = first(registration.course_sessions);
   const senderChannelId = channel === "whatsapp" ? text(session?.whatsapp_channel_id) || null : null;
-  // Reminder deliveries must be unique per scheduled occurrence so a rescheduled course gets a new reminder.
-  // Registration confirmations remain one-time per registration/channel.
-  const occurrence = templateKey === "registration_confirmation" ? "" : `:${new Date(scheduledFor).toISOString()}`;
-  const key = `${registrationId}:${templateKey}:${channel}${occurrence}`;
+  const key = deliveryKey(registrationId, templateKey, channel, scheduledFor);
   const { data: existing } = await supabase.from("message_deliveries").select("id,state,attempt_count").eq("idempotency_key", key).maybeSingle();
   if (existing) return existing as JsonRecord;
   const { data } = await supabase.from("message_deliveries").insert({ registration_id: registrationId, channel, template_key: templateKey, provider: channel === "email" ? "resend" : (isCallbellConfigured() ? "callbell" : "twilio"), sender_channel_id: senderChannelId, state: new Date(scheduledFor).getTime() <= Date.now() ? "queued" : "scheduled", scheduled_for: scheduledFor, idempotency_key: key }).select("id,state,attempt_count").single();
@@ -128,8 +133,8 @@ async function processDelivery(supabase: ReturnType<typeof createAdminClient>, d
   };
   const actionUrl = deliveryType === "onsite" ? text(session?.maps_url) : text(session?.meet_url);
   const templateKey = text(delivery.template_key, "registration_confirmation");
-  if (templateKey !== "registration_confirmation" && (text(course?.state) !== "published" || course?.is_featured !== true)) {
-    const reason = "Course is not featured and published";
+  if (templateKey !== "registration_confirmation" && text(course?.state) !== "published") {
+    const reason = "Course is not published";
     await supabase.from("message_deliveries").update({ state: "cancelled", failure_reason: reason, updated_at: new Date().toISOString() }).eq("id", id);
     return { id, state: "cancelled", reason };
   }
@@ -165,11 +170,11 @@ function localMorningTimestamp(startAtMs: number, timezone: string) {
   return naive - (localAsUtc - naive);
 }
 
-async function scheduleReminders(supabase: ReturnType<typeof createAdminClient>, registration: JsonRecord) {
+async function scheduleReminders(supabase: ReturnType<typeof createAdminClient>, registration: JsonRecord, existingKeys?: Set<string>) {
   if (text(registration.status) !== "confirmed") return;
   const session = first(registration.course_sessions);
   const course = first(session?.courses);
-  if (text(course?.state) !== "published" || course?.is_featured !== true) return;
+  if (text(course?.state) !== "published") return;
   const startsAtMs = Date.parse(text(session?.starts_at));
   const meetUrl = text(session?.meet_url);
   const deliveryType = text(session?.delivery_type);
@@ -184,8 +189,9 @@ async function scheduleReminders(supabase: ReturnType<typeof createAdminClient>,
   for (const [templateKey, timestamp] of reminders) {
     if (timestamp <= now) continue;
     const scheduledFor = new Date(timestamp).toISOString();
-    await ensureDelivery(supabase, registration, "email", templateKey, scheduledFor);
-    if (registration.whatsapp_consent) await ensureDelivery(supabase, registration, "whatsapp", templateKey, scheduledFor);
+    const registrationId = text(registration.id);
+    if (!existingKeys?.has(deliveryKey(registrationId, templateKey, "email", scheduledFor))) await ensureDelivery(supabase, registration, "email", templateKey, scheduledFor);
+    if (registration.whatsapp_consent && !existingKeys?.has(deliveryKey(registrationId, templateKey, "whatsapp", scheduledFor))) await ensureDelivery(supabase, registration, "whatsapp", templateKey, scheduledFor);
   }
 }
 async function run() {
@@ -205,9 +211,23 @@ async function run() {
     created += 1;
   }
   // Reconcile reminders on every run as well, so adding a Meet URL after registration still schedules it.
-  const { data: confirmedRegistrations } = await supabase.from("registrations").select("id,email,phone_e164,whatsapp_consent,status,course_sessions(starts_at,timezone,delivery_type,venue_name,venue_address,maps_url,meet_url,whatsapp_channel_id,courses(state,is_featured))").eq("status", "confirmed").limit(200);
-  for (const registration of confirmedRegistrations ?? []) {
-    await scheduleReminders(supabase, record(registration));
+  const { data: upcomingSessions } = await supabase.from("course_sessions").select("id,courses(state)").gt("starts_at", new Date().toISOString());
+  const upcomingIds = (upcomingSessions ?? []).map(record).filter((session) => text(first(session.courses)?.state) === "published").map((session) => text(session.id)).filter(Boolean);
+  if (upcomingIds.length) {
+    const { data: upcomingRegistrations } = await fetchAllRows((from, to) => supabase.from("registrations").select("id,email,phone_e164,whatsapp_consent,status,course_sessions(starts_at,timezone,delivery_type,venue_name,venue_address,maps_url,meet_url,whatsapp_channel_id,courses(state,is_featured))").eq("status", "confirmed").in("session_id", upcomingIds).order("id").range(from, to));
+    // Load the reminder rows that already exist in a few queries, so each run only creates the missing ones.
+    const existingKeys = new Set<string>();
+    const registrationIds = upcomingRegistrations.map((row) => text(record(row).id)).filter(Boolean);
+    for (let index = 0; index < registrationIds.length; index += 200) {
+      const chunk = registrationIds.slice(index, index + 200);
+      // Match on the planned time, not the stored key: when a course date changes, its reminders are moved
+      // (keeping their old key), and they must not be created a second time.
+      const { data: rows } = await fetchAllRows((from, to) => supabase.from("message_deliveries").select("registration_id,template_key,channel,scheduled_for").in("registration_id", chunk).neq("template_key", "registration_confirmation").order("id").range(from, to));
+      for (const row of rows.map(record)) if (text(row.scheduled_for)) existingKeys.add(deliveryKey(text(row.registration_id), text(row.template_key), text(row.channel), text(row.scheduled_for)));
+    }
+    for (const registration of upcomingRegistrations) {
+      await scheduleReminders(supabase, record(registration), existingKeys);
+    }
   }
   const { data: queued } = await supabase.from("message_deliveries").select("id,registration_id,channel,template_key,state,scheduled_for,attempt_count,sender_channel_id").in("state", ["scheduled", "queued"]).lte("scheduled_for", new Date().toISOString()).order("created_at", { ascending: true }).limit(50);
   const results = [];
