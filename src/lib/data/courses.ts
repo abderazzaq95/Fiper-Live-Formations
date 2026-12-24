@@ -82,9 +82,10 @@ function courseCoverPath(row: JsonRecord) {
   return coverPath;
 }
 
-function formatDate(value: string | null | undefined) {
+// timeZone: the course session's zone, so the date matches the time shown next to it (the server itself runs in UTC).
+function formatDate(value: string | null | undefined, timeZone?: string) {
   if (!value) return "—";
-  return new Intl.DateTimeFormat("ar", { day: "numeric", month: "long", year: "numeric" }).format(new Date(value));
+  return new Intl.DateTimeFormat("ar", { day: "numeric", month: "long", year: "numeric", ...(timeZone ? { timeZone } : {}) }).format(new Date(value));
 }
 
 function mapPublicData(row: JsonRecord, translation: JsonRecord | undefined, session: JsonRecord | undefined, instructor: JsonRecord | undefined, registrationCount = 0): PublicCourseData {
@@ -113,7 +114,7 @@ function mapPublicData(row: JsonRecord, translation: JsonRecord | undefined, ses
     description,
     isoStart: startsAt,
     isoEnd: endDate.toISOString(),
-    dateLabel: formatDate(startsAt),
+    dateLabel: formatDate(startsAt, asText(session?.timezone, "Africa/Casablanca")),
     timeLabel: new Intl.DateTimeFormat("ar", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: asText(session?.timezone, "Africa/Casablanca") }).format(startDate),
     timezone: asText(session?.timezone, "Africa/Casablanca"),
     duration: String(durationMinutes) + " دقيقة",
@@ -335,7 +336,7 @@ export async function listPublicActiveCourses(): Promise<Course[]> {
 export async function listDashboardCourses(): Promise<DashboardCourse[]> {
   try {
     const supabase = await createClient();
-    const { data: courses, error } = await supabase.from("courses").select("id,slug,default_locale,state,is_featured,cover_path,course_translations(locale,title),course_sessions(id,starts_at,capacity,registration_open)").order("created_at", { ascending: false });
+    const { data: courses, error } = await supabase.from("courses").select("id,slug,default_locale,state,is_featured,cover_path,course_translations(locale,title),course_sessions(id,starts_at,timezone,capacity,registration_open)").order("created_at", { ascending: false });
     if (error || !courses) return [];
 
     const sessionIds = courses.flatMap((course) => asArray((course as JsonRecord).course_sessions).map((session) => asText(session.id))).filter(Boolean);
@@ -352,7 +353,7 @@ export async function listDashboardCourses(): Promise<DashboardCourse[]> {
       const state = asText(row.state);
       const isOpen = session?.registration_open === true;
       const status = state === "draft" ? "مسودة" : state === "completed" ? "مكتملة" : count >= capacity && capacity > 0 && isOpen ? "قائمة انتظار" : isOpen ? "مفتوح" : "مغلق";
-      return { id: asText(row.id), slug: asText(row.slug, asText(row.id)), featured: row.is_featured === true, coverImage: courseCoverPath(row), title: asText(translation?.title, "دورة بدون عنوان"), date: formatDate(asText(session?.starts_at)), startsAt: asText(session?.starts_at), registrations: count, capacity, registrationOpen: isOpen, status, tone: status === "قائمة انتظار" ? "amber" : status === "مسودة" ? "slate" : status === "مغلق" ? "red" : "green" };
+      return { id: asText(row.id), slug: asText(row.slug, asText(row.id)), featured: row.is_featured === true, coverImage: courseCoverPath(row), title: asText(translation?.title, "دورة بدون عنوان"), date: formatDate(asText(session?.starts_at), asText(session?.timezone, "Africa/Casablanca")), startsAt: asText(session?.starts_at), registrations: count, capacity, registrationOpen: isOpen, status, tone: status === "قائمة انتظار" ? "amber" : status === "مسودة" ? "slate" : status === "مغلق" ? "red" : "green" };
     });
   } catch {
     return [];
