@@ -20,7 +20,7 @@ function text(value: unknown, fallback = "") {
 
 function formatDateTime(value: string | null | undefined) {
   if (!value) return "—";
-  return new Intl.DateTimeFormat("ar", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
+  return new Intl.DateTimeFormat("ar", { dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Berlin" }).format(new Date(value));
 }
 
 function formatTime(value: string | null | undefined, timeZone: string) {
@@ -184,6 +184,8 @@ export type DeliveryRow = {
   state: string;
   recipient: string;
   time: string;
+  plannedAt: string;
+  sentAt: string;
   failureReason: string;
   sender: string;
 };
@@ -201,7 +203,7 @@ export async function getDashboardDeliveries(): Promise<DeliveryData> {
     const supabase = await createClient();
     const { data, error } = await supabase
       .from("message_deliveries")
-      .select("id,channel,template_key,provider,state,failure_reason,created_at,registrations(full_name,email),whatsapp_channels(label,phone_e164)")
+      .select("id,channel,template_key,provider,state,failure_reason,created_at,scheduled_for,sent_at,registrations(full_name,email),whatsapp_channels(label,phone_e164)")
       .order("created_at", { ascending: false })
       .limit(100);
     if (error || !data) return { rows: [], emailTotal: 0, whatsappTotal: 0, failed: 0, delivered: 0 };
@@ -217,6 +219,8 @@ export async function getDashboardDeliveries(): Promise<DeliveryData> {
         state: text(row.state, "queued"),
         recipient: text(registration?.full_name, text(registration?.email, "—")),
         time: formatDateTime(text(row.created_at)),
+        plannedAt: text(row.scheduled_for) ? formatDateTime(text(row.scheduled_for)) : "",
+        sentAt: text(row.sent_at) ? formatDateTime(text(row.sent_at)) : "",
         failureReason: text(row.failure_reason),
         sender: text(sender?.phone_e164, text(sender?.label)),
       } satisfies DeliveryRow;
